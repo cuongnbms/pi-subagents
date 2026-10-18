@@ -22,6 +22,7 @@ import {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { BUILTIN_TOOL_NAMES, getAgentConfig, getConfig, getMemoryToolNames, getReadOnlyMemoryToolNames, getToolNamesForType } from "./agent-types.js";
+import { createChildEventBus, trackBackgroundTasks, waitForBackgroundTasks } from "./background-tasks.js";
 import { runInChildSessionContext } from "./child-context.js";
 import { buildParentContext, extractText } from "./context.js";
 import { DEFAULT_AGENTS } from "./default-agents.js";
@@ -888,8 +889,11 @@ export async function runAgent(
           isProjectTrusted: () => false,
         });
   const nestedCallGate: NestedCallGate = {};
+  // Held so the runner can read the child's pi-background-tasks service.
+  const childEvents = createChildEventBus();
 
   const loader = new DefaultResourceLoader({
+    eventBus: childEvents,
     settingsManager,
     // pi's CLI hands its built-in extensions to the loader it builds; this one starts
     // with none. Forwarded as `builtin:` resources they load as in the main session —
@@ -1208,6 +1212,7 @@ export async function runAgent(
   }
 
   options.onSessionCreated?.(session);
+  trackBackgroundTasks(session, childEvents);
 
   const run = observeRun(session, { ...options, maxTurns: resolveEffectiveMaxTurns(type, options.maxTurns) });
 
@@ -1227,11 +1232,13 @@ export async function runAgent(
   // on counts as this run's output (a fresh session, so usually 0).
   const startLen = session.messages.length;
   let structuredRetried = false;
+  let backgroundFailure: string | undefined;
   try {
     // A signal that fired before this point never calls the listener above, and
     // pi's `session.abort()` is a no-op until a run is active — so a child whose
     // parent is already gone is not prompted at all.
     if (options.signal?.aborted !== true) await session.prompt(effectivePrompt);
+    backgroundFailure = await waitForBackgroundTasks(session, { signal: options.signal, isAborted: () => run.aborted });
 
     // One more prompt when a schema was asked for and nothing usable came back
     // — the model answered in prose, or only ever called the tool invalidly.
@@ -1242,6 +1249,7 @@ export async function runAgent(
       && !run.aborted && options.signal?.aborted !== true) {
       structuredRetried = true;
       await session.prompt(structuredRetryPrompt(structuredCapture));
+      backgroundFailure = await waitForBackgroundTasks(session, { signal: options.signal, isAborted: () => run.aborted });
     }
   } finally {
     run.unsubscribe();
@@ -1263,7 +1271,7 @@ export async function runAgent(
     session,
     aborted: run.aborted,
     steered: run.steered,
-    failure: finalTurnError(session, startLen) ?? structuredFailure,
+    failure: finalTurnError(session, startLen) ?? structuredFailure ?? backgroundFailure,
     ...(structuredCapture?.json !== undefined ? { structuredJson: structuredCapture.json } : {}),
     ...(structuredRetried ? { structuredRetried } : {}),
   };
@@ -1290,10 +1298,12 @@ export async function resumeAgent(
   const collector = collectResponseText(session);
   const cleanupAbort = forwardAbortSignal(session, options.signal);
   const run = observeRun(session, { ...options, maxTurns: resolveEffectiveMaxTurns(options.type, options.maxTurns) });
+  let backgroundFailure: string | undefined;
 
   try {
     // Already aborted: not prompted, as in `runAgent`.
     if (options.signal?.aborted !== true) await session.prompt(prompt);
+    backgroundFailure = await waitForBackgroundTasks(session, { signal: options.signal, isAborted: () => run.aborted });
   } finally {
     collector.unsubscribe();
     run.unsubscribe();
@@ -1302,7 +1312,7 @@ export async function resumeAgent(
 
   return {
     text: collector.getText().trim() || getLastAssistantText(session, startLen),
-    failure: finalTurnError(session, startLen),
+    failure: finalTurnError(session, startLen) ?? backgroundFailure,
     aborted: run.aborted,
     steered: run.steered,
   };
