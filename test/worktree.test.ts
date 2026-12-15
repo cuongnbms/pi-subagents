@@ -410,7 +410,9 @@ describe("cleanupWorktree — failure path", () => {
     // manager's settle path and take the whole record down with it.
     const wt = (await createWorktree(pi, repoDir, "corrupt"))!;
     writeFileSync(join(wt.path, "work.txt"), "agent output");
-    // Break the worktree's link back to the repo.
+    // Break the worktree's link back to the repo. Removed first: git for Windows
+    // marks `.git` hidden, and Windows refuses to overwrite a hidden file.
+    rmSync(join(wt.path, ".git"));
     writeFileSync(join(wt.path, ".git"), "gitdir: /nonexistent/path/that/is/not/a/repo");
 
     const result = await cleanupWorktree(pi, repoDir, wt, "corrupted agent");
@@ -486,13 +488,14 @@ describe("worktree isolation switch", () => {
   // The switch gates callers; it deliberately does not disarm createWorktree
   // itself, so a caller that has already decided (agent-manager checks first)
   // still gets a real worktree rather than a silent no-op.
-  it("does not disable createWorktree directly", () => {
+  it("does not disable createWorktree directly", async () => {
     const repoDir = initGitRepo();
     try {
       setWorktreeIsolationEnabled(false);
-      const wt = createWorktree(repoDir, "switch-test");
-      expect(wt).toBeDefined();
-      cleanupWorktree(repoDir, wt!, "switch test");
+      const pi = mockPi();
+      const wt = await createWorktree(pi, repoDir, "switch-test");
+      expect(wt?.path).toBeTruthy();
+      await cleanupWorktree(pi, repoDir, wt!, "switch test");
     } finally {
       pruneWorktrees(repoDir);
       rmSync(repoDir, { recursive: true, force: true });

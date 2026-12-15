@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { WorkflowMeta } from "../src/workflow/meta.js";
 import {
+  activePhaseLabel,
   buildPhaseGroups,
   collapse,
   displayState,
   elapsedMs,
   footerPhaseLabel,
-  formatDuration,
+  formatElapsed,
+  formatElapsedCompact,
   gerund,
   header,
   isLive,
@@ -303,6 +305,19 @@ describe("stats", () => {
     expect(result.complete).toBe(false);
   });
 
+  it("counts each agent once across the entries the runtime appends for it", () => {
+    // The runtime appends an entry per transition — queued, started, progress,
+    // settled — so a two-agent run logs eight entries, not two.
+    const lifecycle = (index: number, settled: "done" | "error") => [
+      agentEntry({ index, queuedAt: 1 }),
+      agentEntry({ index, queuedAt: 1, startedAt: 2 }),
+      agentEntry({ index, queuedAt: 1, startedAt: 2, state: "progress", lastProgressAt: 3 }),
+      agentEntry({ index, queuedAt: 1, startedAt: 2, state: settled }),
+    ];
+    const result = stats([...lifecycle(0, "done"), ...lifecycle(1, "error")], 2);
+    expect(result).toEqual({ done: 1, failedCount: 1, started: 2, running: false, total: 2, complete: true });
+  });
+
   it("is not complete for an empty log", () => {
     expect(stats([]).complete).toBe(false);
   });
@@ -334,15 +349,42 @@ describe("elapsedMs", () => {
   });
 });
 
-describe("formatDuration", () => {
+describe("formatElapsed", () => {
   it.each([
-    [0, "0ms"],
-    [340, "340ms"],
+    [0, "0s"],
+    [340, "0s"],
+    [-500, "0s"],
     [9000, "9s"],
-    [72_000, "1m12s"],
-    [3_600_000, "60m00s"],
+    [11_600, "11s"], // rounded down under a minute
+    [59_999, "59s"],
+    [60_000, "1m 0s"],
+    [72_000, "1m 12s"],
+    [763_000, "12m 43s"],
+    [763_600, "12m 44s"], // rounded past a minute
+    [119_600, "2m 0s"], // the rounded second carries into the minute
+    [3_599_600, "1h 0m 0s"], // and on into the hour
+    [3_600_000, "1h 0m 0s"],
+    [13_037_000, "3h 37m 17s"],
+    [86_399_600, "1d 0h 0m"], // and on into the day
+    [93_784_000, "1d 2h 3m"], // seconds drop out from a day on
   ])("formats %ims as %s", (ms, expected) => {
-    expect(formatDuration(ms)).toBe(expected);
+    expect(formatElapsed(ms)).toBe(expected);
+  });
+});
+
+describe("formatElapsedCompact", () => {
+  it.each([
+    [0, "0s"],
+    [-500, "0s"],
+    [11_600, "11s"],
+    [59_999, "59s"],
+    [65_000, "1m05s"],
+    [763_999, "12m43s"], // rounded down throughout
+    [3_600_000, "1h00m"],
+    [13_037_000, "3h37m"],
+    [93_784_000, "1d02h"],
+  ])("formats %ims as %s", (ms, expected) => {
+    expect(formatElapsedCompact(ms)).toBe(expected);
   });
 });
 
@@ -356,7 +398,7 @@ describe("header", () => {
       agentEntry({ index: 1, state: "progress" }),
     ]);
     const line = header(task, meta, groups, 7, 73_000);
-    expect(line.stats).toBe("1/7 agents · 1m12s");
+    expect(line.stats).toBe("1/7 agents · 1m 12s");
     expect(line.name).toBe("review-changes");
     expect(line.subtext).toBe("review the diff");
   });
@@ -495,5 +537,36 @@ describe("footerPhaseLabel", () => {
 
   it("returns empty when no phase is active", () => {
     expect(footerPhaseLabel({ titles: [], positionStart: 0, totalPhases: 0 })).toBe("");
+  });
+});
+
+describe("activePhaseLabel", () => {
+  const phase = (index: number, title: string): WorkflowEntry => ({ type: "workflow_phase", index, title });
+  const meta = [{ title: "Scan" }, { title: "Review" }, { title: "Report" }];
+
+  it("names the phase with work outstanding, and where it sits among the declared ones", () => {
+    const log = collapse([
+      phase(0, "Scan"),
+      agentEntry({ index: 0, phaseIndex: 0, state: "done" }),
+      phase(1, "Review"),
+      agentEntry({ index: 1, phaseIndex: 1, state: "start" }),
+    ]);
+    expect(activePhaseLabel(log, meta)).toBe("Reviewing (2/3)");
+  });
+
+  it("joins phases a pipeline has in flight at once", () => {
+    const log = collapse([
+      phase(0, "Scan"),
+      agentEntry({ index: 0, phaseIndex: 0, state: "start" }),
+      phase(1, "Review"),
+      agentEntry({ index: 1, phaseIndex: 1, state: "start" }),
+    ]);
+    expect(activePhaseLabel(log, meta)).toBe("Scanning & Reviewing");
+  });
+
+  it("is empty for a run without phases, and once every phase settles", () => {
+    expect(activePhaseLabel(collapse([unphasedEntry(0)]), meta)).toBe("");
+    const settled = collapse([phase(0, "Scan"), agentEntry({ index: 0, phaseIndex: 0, state: "done" })]);
+    expect(activePhaseLabel(settled, meta)).toBe("");
   });
 });

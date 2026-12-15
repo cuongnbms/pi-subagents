@@ -4,8 +4,8 @@
 
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import type { Model } from "@earendil-works/pi-ai";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext, LoadExtensionsResult } from "@earendil-works/pi-coding-agent";
 import {
   type AgentSession,
@@ -21,18 +21,21 @@ import {
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import { abortable } from "./abortable.js";
 import { BUILTIN_TOOL_NAMES, getAgentConfig, getConfig, getMemoryToolNames, getReadOnlyMemoryToolNames, getToolNamesForType } from "./agent-types.js";
 import { createChildEventBus, trackBackgroundTasks, waitForBackgroundTasks } from "./background-tasks.js";
+import { getCacheRetention, installCacheRetention } from "./cache-retention.js";
 import { runInChildSessionContext } from "./child-context.js";
 import { buildParentContext, extractText } from "./context.js";
+import { deniedToolNames } from "./custom-agents.js";
 import { DEFAULT_AGENTS } from "./default-agents.js";
 import { detectEnv } from "./env.js";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
-import { createNestedSubagentTools, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
-import { buildAgentPrompt, type PromptExtras } from "./prompts.js";
+import { createNestedSubagentTools, formatChildCompletions, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
+import { buildAgentPrompt, inheritableParentPrompt, type PromptExtras } from "./prompts.js";
 import { preloadSkills } from "./skill-loader.js";
 import { createStructuredCapture, createStructuredOutputTool, structuredRetryPrompt } from "./structured-output.js";
-import type { SubagentType, ThinkingLevel } from "./types.js";
+import type { SessionLayout, SubagentType, ThinkingLevel } from "./types.js";
 import type { LifetimeUsage } from "./usage.js";
 import type { CompiledSchema } from "./workflow/json-schema.js";
 
@@ -80,11 +83,12 @@ export function extensionCanonicalName(extPath: string): string {
  *   - a `node_modules` directory: a package never spans one (it's where OTHER
  *     packages live), so reaching it means we've climbed out of the package —
  *     stop before reading a consumer's or parent package's manifest.
- * The name is then taken only when that root's `pi.extensions` manifest actually
- * lists this entry. That "declares this entry" check is deliberate: our own test
- * fixtures live under this repo, whose root manifest declares `./src/index.ts`
- * as `@tintinweb/pi-subagents`, so a looser rule would misattribute every
- * co-located file to `pi-subagents`.
+ * The name is then taken only when that root's `pi.extensions` manifest declares
+ * this entry, either as the file itself or as a directory containing it (pi
+ * expands `"./dist"` to `dist/index.js`). That "declares this entry" check is
+ * deliberate: our own test fixtures live under this repo, whose root manifest
+ * declares `./src/index.ts` as `@tintinweb/pi-subagents`, so a looser rule would
+ * misattribute every co-located file to `pi-subagents`.
  */
 function extensionPackageName(extPath: string): string | undefined {
   // `builtin:<name>` names no file; climbing from it would read the process cwd's manifest.
@@ -108,7 +112,15 @@ function extensionPackageName(extPath: string): string | undefined {
     if (
       typeof pkg.name === "string" &&
       Array.isArray(entries) &&
-      entries.some((e) => typeof e === "string" && resolve(dir, e) === entry)
+      entries.some((e) => {
+        if (typeof e !== "string") return false;
+        // A declaration may name a directory (`"./dist"`) that pi resolves to
+        // `dist/index.js`, so an entry belongs to this package when it equals the
+        // declaration or lives underneath it. The `${sep}` boundary keeps that
+        // prefix test platform-correct (`dist-v2` never matches `"./dist"`).
+        const declared = resolve(dir, e);
+        return declared === entry || entry.startsWith(`${declared}${sep}`);
+      })
     ) {
       const short = pkg.name.startsWith("@") ? pkg.name.slice(pkg.name.indexOf("/") + 1) : pkg.name;
       return short.toLowerCase();
@@ -210,6 +222,23 @@ export function parseExtSelectors(entries: string[]): {
   return { extNames, narrowing };
 }
 
+/** pi's MCP resource tools, which it counts as MCP tools alongside `mcp__<server>__<tool>`. */
+const MCP_RESOURCE_TOOL_NAMES = new Set(["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]);
+
+/** The tools that reach `codemode`/`deferred` MCP tools: neither is declared to the model. */
+const MCP_BRIDGE_TOOL_NAMES = new Set(["codemode", "tool_search"]);
+
+const isMcpToolName = (name: string) => name.startsWith("mcp__") || MCP_RESOURCE_TOOL_NAMES.has(name);
+
+/** Whether `name` matches one of the `tools:` `mcp__` entries: an exact name or a `*` pattern. */
+function matchesToolPattern(name: string, patterns: readonly string[]): boolean {
+  return patterns.some((p) =>
+    p.includes("*")
+      ? new RegExp(`^${p.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`).test(name)
+      : p === name,
+  );
+}
+
 /**
  * Keep a subagent's tool scope correct as extensions register tools over time.
  *
@@ -243,6 +272,8 @@ export function installExtensionToolScope(
     disallowedSet: Set<string> | undefined;
     extNames: Set<string>;
     narrowing: Map<string, Set<string>>;
+    /** Bare `mcp__` entries from `tools:`; undefined leaves MCP tools to the rules above. */
+    mcpToolPatterns: string[] | undefined;
     /**
      * Injected `customTools` to keep active regardless of the built-in list.
      *
@@ -256,7 +287,8 @@ export function installExtensionToolScope(
     nestedCallGate: NestedCallGate;
   },
 ): void {
-  const { loader, toolNames, disallowedSet, extNames, narrowing, readmitToolNames, nestedCallGate } = ctx;
+  const { loader, toolNames, disallowedSet, extNames, narrowing, mcpToolPatterns, readmitToolNames, nestedCallGate } =
+    ctx;
 
   // The names allowed right now. Mirrors the `ext:` opt-in flip: when any `ext:`
   // selector is present, extension tools become an explicit allowlist — a loaded
@@ -277,6 +309,20 @@ export function installExtensionToolScope(
         keep.add(name);
       }
     }
+    // Bare `mcp__` entries, as in pi's `--tools`: only matching MCP tools stay, from
+    // whichever extension serves them (pi's MCP or an adapter), even one the `ext:`
+    // opt-in left out — and so do the bridges that reach them.
+    if (mcpToolPatterns) {
+      for (const name of keep) {
+        if (isMcpToolName(name) && !matchesToolPattern(name, mcpToolPatterns)) keep.delete(name);
+      }
+      for (const extension of loader.getExtensions().extensions) {
+        for (const name of extension.tools.keys()) {
+          if (disallowedSet?.has(name)) continue;
+          if (MCP_BRIDGE_TOOL_NAMES.has(name) || matchesToolPattern(name, mcpToolPatterns)) keep.add(name);
+        }
+      }
+    }
     for (const name of EXCLUDED_TOOL_NAMES) keep.delete(name);
     // Injected tools are legitimately active for this agent — re-admit them so
     // the renarrow keeps them in the active set and beforeToolCall doesn't
@@ -286,10 +332,15 @@ export function installExtensionToolScope(
     return keep;
   };
 
-  // Names this agent selects explicitly: its built-ins, injected tools, and
-  // `ext:foo/bar` narrowings. pi activates a named tool even when it is
+  // Names this agent selects explicitly: its built-ins, injected tools, `ext:foo/bar`
+  // narrowings and exact `mcp__` entries. pi activates a named tool even when it is
   // `defaultActive: false`, as `--tools` does.
-  const named = new Set([...toolNames, ...readmitToolNames, ...[...narrowing.values()].flatMap((s) => [...s])]);
+  const named = new Set([
+    ...toolNames,
+    ...readmitToolNames,
+    ...[...narrowing.values()].flatMap((s) => [...s]),
+    ...(mcpToolPatterns ?? []).filter((p) => !p.includes("*")),
+  ]);
 
   // Activate what pi itself would: only tools declared to the model (`direct`/
   // `model-only` exposure), and of those only named ones or ones not opted out
@@ -404,6 +455,19 @@ let rememberAgents = true;
 export function getRememberAgents(): boolean { return rememberAgents; }
 /** Set whether subagent sessions are persisted by default. */
 export function setRememberAgents(b: boolean): void { rememberAgents = b; }
+
+/**
+ * Where a persisted subagent session is created, from the `sessionLayout`
+ * setting. `per-parent` by default: pi reads its sessions folder one level
+ * deep, so a child saved in a folder of its own stays out of `--continue`,
+ * `/resume` and id lookup, which then show only the user's conversations.
+ */
+let sessionLayout: SessionLayout = "per-parent";
+
+/** Where persisted subagent sessions are created. */
+export function getSessionLayout(): SessionLayout { return sessionLayout; }
+/** Set where persisted subagent sessions are created. */
+export function setSessionLayout(layout: SessionLayout): void { sessionLayout = layout; }
 
 /** Additional turns allowed after the soft limit steer message. */
 let graceTurns = 5;
@@ -540,6 +604,11 @@ export interface RunOptions {
    * fails at the call that wrote it rather than inside the child.
    */
   structuredOutput?: CompiledSchema;
+  /**
+   * Tools to deny this one spawn, on top of the agent definition's own
+   * `disallowedTools`. Set by the workflow host, for `agent({ disallowedTools })`.
+   */
+  disallowedTools?: string[];
   /** Runtime bridge for opt-in child-safe nested delegation. */
   nestedRuntime?: {
     manager: NestedAgentManager;
@@ -619,31 +688,100 @@ function getLastAssistantText(session: AgentSession, startIndex = 0): string {
 
 /**
  * Error message of THIS invocation's final assistant message, when that turn
- * failed. Two failure shapes, both keyed off how the final turn STOPPED:
+ * failed. Three failure shapes, all keyed off how the final turn STOPPED:
  *   - stopReason "error": a provider failure pi resolved instead of rejecting
  *     (any text; partial output is surfaced separately).
+ *   - stopReason "aborted": the run was cut short, e.g. an extension inside the
+ *     child called `ctx.abort()` (#494). Aborts this extension causes still
+ *     settle as "stopped" (parent/user stop) or "aborted" (turn limit): the
+ *     manager's `settleOutcome` ranks both above a failure.
  *   - stopReason "length" with NO text: a silent max-token death — the run hit
  *     the output-token ceiling before writing anything, which would otherwise
  *     land as a "completed" run with an empty result (the #144 symptom).
  * Everything else completes: a clean "stop"/"toolUse" final, and — crucially — a
  * "length" stop that DID produce text (a legitimate truncated-but-useful answer).
- * "aborted" is handled by the manager's abort flag / "stopped" guard, not here.
  * Bounded by `startIndex` (like the text fallback) so a resume that produced no
  * assistant message of its own never inherits a PRIOR turn's stop reason.
  */
 function finalTurnError(session: AgentSession, startIndex = 0): string | undefined {
-  for (let i = session.messages.length - 1; i >= startIndex; i--) {
-    const msg = session.messages[i];
-    if (msg.role !== "assistant") continue;
-    if (msg.stopReason === "error") {
-      return (msg as { errorMessage?: string }).errorMessage?.trim() || "provider error with no output";
-    }
-    if (msg.stopReason === "length" && !extractText(msg.content).trim()) {
-      return "run hit the output token limit before producing any text";
-    }
-    return undefined;
+  const msg = finalAssistant(session, startIndex);
+  if (msg?.stopReason === "error") return msg.errorMessage?.trim() || "provider error with no output";
+  if (msg?.stopReason === "aborted") return msg.errorMessage?.trim() || "run was aborted";
+  if (msg?.stopReason === "length" && !extractText(msg.content).trim()) {
+    return "run hit the output token limit before producing any text";
   }
   return undefined;
+}
+
+/** The last assistant message at or after `startIndex`: how this invocation's final turn ended. */
+function finalAssistant(session: AgentSession, startIndex: number): AssistantMessage | undefined {
+  for (let i = session.messages.length - 1; i >= startIndex; i--) {
+    const msg = session.messages[i];
+    if (msg.role === "assistant") return msg;
+  }
+  return undefined;
+}
+
+/** The agent whose own nested children a run drains, and the manager that holds them. */
+export interface ChildDrain {
+  manager: NestedAgentManager;
+  parentAgentId: string;
+}
+
+/**
+ * Keep an agent's run open while background children it started are still
+ * running, and hand it each batch of their results as a further turn — the
+ * main session's headless drain, one level down. Without it the run ends
+ * first, the manager stops the children, and their work is lost while the
+ * agent's answer calls them "running".
+ *
+ * Results the agent already read (`get_subagent_result`, an inline resume)
+ * are marked consumed and not sent again; neither are children started before
+ * `since` — a resume's earlier, cut-short run owned those, and the agent can
+ * still fetch them by id. Ends when nothing is pending, the
+ * run is aborted (signal or turn limit), or its last turn failed; the manager's
+ * `abortOwnedChildren` then stops whatever is left, as before.
+ */
+async function drainChildren(
+  session: AgentSession,
+  drain: ChildDrain | undefined,
+  run: { aborted: boolean },
+  signal: AbortSignal | undefined,
+  startIndex: number,
+  since: number,
+): Promise<void> {
+  if (!drain) return;
+  while (!run.aborted && signal?.aborted !== true && finalTurnError(session, startIndex) === undefined) {
+    const unread = drain.manager.settledChildren(drain.parentAgentId)
+      .filter(r => !r.resultConsumed && r.startedAt >= since);
+    if (unread.length > 0) {
+      for (const r of unread) r.resultConsumed = true;
+      await session.prompt(formatChildCompletions(unread));
+      continue;
+    }
+    // No prompt is active while it waits, so pi only queues a steer (the
+    // record still says "running", so steering is accepted). Run it as the next
+    // turn rather than leave it until a child finishes. Already expanded when
+    // it was queued, hence no second expansion.
+    if (session.getSteeringMessages().length > 0) {
+      await session.prompt(session.clearQueue().steering.join("\n\n"), { expandPromptTemplates: false });
+      continue;
+    }
+    let unsubscribe = () => {};
+    const steered = new Promise<void>(resolve => {
+      unsubscribe = session.subscribe(event => {
+        if (event.type === "queue_update" && event.steering.length > 0) resolve();
+      });
+    });
+    try {
+      const childPending = drain.manager.waitForChild(drain.parentAgentId);
+      if (!(await abortable(Promise.race([childPending, steered.then(() => true)]), signal))) return;
+    } catch {
+      return; // stopped while waiting: the settle path stops the children
+    } finally {
+      unsubscribe();
+    }
+  }
 }
 
 /** The per-run callbacks a spawn and a resume share, plus the resolved turn limit. */
@@ -730,6 +868,26 @@ function resolveConfiguredSessionDir(sessionDir: string | undefined, cwd: string
   return resolve(cwd, sessionDir);
 }
 
+/**
+ * Open an agent's saved session to continue it — or a copy of it, when the
+ * session belongs to another parent.
+ *
+ * pi's `/fork` and `/clone` copy the parent's entries, saved agent records
+ * included, so two parent sessions can each resume the same agent. Appending
+ * both continuations to one file would interleave two histories in it. The
+ * child's header names the parent that spawned it; a resume from any other
+ * parent forks the child alongside, exactly as pi forked the parent, and the
+ * copy is that parent's from then on. A header with no parent (a child
+ * spawned from a context without a session file) gives nothing to compare,
+ * so it opens in place as before.
+ */
+function reopenSession(file: string, parentSessionFile: string | undefined, sessionDir: string | undefined): SessionManager {
+  const opened = SessionManager.open(file, sessionDir);
+  const owner = opened.getHeader()?.parentSession;
+  if (owner === undefined || owner === parentSessionFile) return opened;
+  return SessionManager.forkFrom(file, opened.getCwd(), sessionDir, { parentSession: parentSessionFile });
+}
+
 export async function runAgent(
   ctx: ExtensionContext,
   type: SubagentType,
@@ -747,8 +905,9 @@ export async function runAgent(
 
   const env = await detectEnv(options.pi, effectiveCwd);
 
-  // Get parent system prompt for append-mode agents
-  const parentSystemPrompt = ctx.getSystemPrompt();
+  // Get parent system prompt for append-mode agents, without the sections the
+  // child session renders itself (skills, cwd, extension sections).
+  const parentSystemPrompt = inheritableParentPrompt(ctx.getSystemPrompt(), ctx.cwd);
 
   // Build prompt extras (memory, skill preloading)
   const extras: PromptExtras = {};
@@ -775,12 +934,16 @@ export async function runAgent(
 
   let toolNames = getToolNamesForType(type);
 
+  // The definition's deny list plus this spawn's. Built once: the memory check
+  // below and the tool scoping after it must agree on what is denied.
+  const deniedNames = [...(agentConfig?.disallowedTools ?? []), ...(deniedToolNames(options.disallowedTools) ?? [])];
+  const disallowedSet = deniedNames.length > 0 ? new Set(deniedNames) : undefined;
+
   // Persistent memory: detect write capability and branch accordingly.
   // Account for disallowedTools — a tool in the base set but on the denylist is not truly available.
   if (agentConfig?.memory) {
     const existingNames = new Set(toolNames);
-    const denied = agentConfig.disallowedTools ? new Set(agentConfig.disallowedTools) : undefined;
-    const effectivelyHas = (name: string) => existingNames.has(name) && !denied?.has(name);
+    const effectivelyHas = (name: string) => existingNames.has(name) && !disallowedSet?.has(name);
     const hasWriteTools = effectivelyHas("write") || effectivelyHas("edit");
 
     if (hasWriteTools) {
@@ -794,6 +957,42 @@ export async function runAgent(
       if (extraNames.length > 0) toolNames = [...toolNames, ...extraNames];
       extras.memoryBlock = buildReadOnlyMemoryBlock(agentConfig.name, agentConfig.memory, configCwd);
     }
+  }
+
+  // Nested delegation tools (opt-in, ownership-scoped). Empty unless the agent
+  // set `allowed_subagents` and a nestedRuntime was provided — and never when
+  // isolated. Their names collide with EXCLUDED_TOOL_NAMES by design, so the
+  // scoping below re-admits them explicitly (registry deny + active-set narrow).
+  // Decided before the prompt is built, which says so when the agent delegates.
+  const effectiveMaxDepth = options.nestedRuntime?.maxSubagentDepth ?? getMaxSubagentDepth();
+  // At (or past) the cap this agent can never spawn, so it can never own a child
+  // to fetch from or steer either — inject nothing rather than three tools whose
+  // every call is an error. This is also what makes `maxSubagentDepth` 0/1 mean
+  // "nesting off" instead of "nesting always fails".
+  const nestedRuntime = options.nestedRuntime && options.nestedRuntime.depth < effectiveMaxDepth
+    ? options.nestedRuntime
+    : undefined;
+  // A workflow agent running the built-in general-purpose (what an untyped
+  // agent() gets) does not delegate: Claude Code's `workflow-subagent` drops the
+  // Agent tool, and the workflow script is what fans out. A custom agent's own
+  // `allowed_subagents` still applies.
+  const builtinInWorkflow = options.workflow === true && agentConfig?.isDefault === true;
+  const nestedTools = agentConfig?.allowedSubagents && nestedRuntime && !isolated && !builtinInWorkflow
+    ? createNestedSubagentTools({
+        manager: nestedRuntime.manager,
+        pi: options.pi,
+        parentAgentId: nestedRuntime.parentAgentId,
+        depth: nestedRuntime.depth,
+        maxSubagentDepth: effectiveMaxDepth,
+        allowedSubagents: agentConfig.allowedSubagents,
+        configCwd,
+      })
+    : [];
+  const nestedToolNames = new Set(nestedTools.map(tool => tool.name));
+  // Only where the built-in general-purpose can actually spawn — not in a
+  // workflow, at the depth cap, isolated, or with `Agent` disallowed.
+  if (agentConfig?.isDefault && nestedToolNames.has("Agent") && !disallowedSet?.has("Agent")) {
+    extras.delegationGuideline = true;
   }
 
   // Build system prompt from agent config
@@ -943,6 +1142,13 @@ export async function runAgent(
       }
     }
   }
+  // MCP tools come from extensions, so with none loaded these entries cannot match.
+  if (agentConfig?.mcpToolPatterns && noExtensions) {
+    options.onToolActivity?.({
+      type: "end",
+      toolName: `tools-error:${agentConfig.mcpToolPatterns.join(", ")} requested by agent "${type}" need extensions, but it loads none`,
+    });
+  }
 
   // A subagent spawns mid-task, so a bad `extensions:`/`ext:` entry warns rather
   // than aborts. Two distinct misconfigurations to catch:
@@ -997,42 +1203,22 @@ export async function runAgent(
     }
   }
 
-  // Resolve model: explicit option > config.model > parent model
-  const model = options.model ?? resolveDefaultModel(
+  // A reopened conversation carries the model and thinking level it ran with,
+  // and createAgentSession restores both when none is passed — so a reopen keeps
+  // them, as a live resume keeps its session's (#462). Only an explicit option
+  // outranks them; the agent file and the parent do not.
+  const reopening = options.resumeSessionFile !== undefined;
+
+  // Resolve model: explicit option > (reopen: the session's own) > config.model > parent model
+  const model = options.model ?? (reopening ? undefined : resolveDefaultModel(
     ctx.model, ctx.modelRegistry, agentConfig?.model,
-  );
+  ));
 
-  // Resolve thinking level: explicit option > agent config > undefined (inherit)
-  const thinkingLevel = options.thinkingLevel ?? agentConfig?.thinking;
-
-  const disallowedSet = agentConfig?.disallowedTools
-    ? new Set(agentConfig.disallowedTools)
-    : undefined;
-
-  // Nested delegation tools (opt-in, ownership-scoped). Empty unless the agent
-  // set `allowed_subagents` and a nestedRuntime was provided — and never when
-  // isolated. Their names collide with EXCLUDED_TOOL_NAMES by design, so the
-  // scoping below re-admits them explicitly (registry deny + active-set narrow).
-  const effectiveMaxDepth = options.nestedRuntime?.maxSubagentDepth ?? getMaxSubagentDepth();
-  // At (or past) the cap this agent can never spawn, so it can never own a child
-  // to fetch from or steer either — inject nothing rather than three tools whose
-  // every call is an error. This is also what makes `maxSubagentDepth` 0/1 mean
-  // "nesting off" instead of "nesting always fails".
-  const nestedRuntime = options.nestedRuntime && options.nestedRuntime.depth < effectiveMaxDepth
-    ? options.nestedRuntime
-    : undefined;
-  const nestedTools = agentConfig?.allowedSubagents && nestedRuntime && !isolated
-    ? createNestedSubagentTools({
-        manager: nestedRuntime.manager,
-        pi: options.pi,
-        parentAgentId: nestedRuntime.parentAgentId,
-        depth: nestedRuntime.depth,
-        maxSubagentDepth: effectiveMaxDepth,
-        allowedSubagents: agentConfig.allowedSubagents,
-        configCwd,
-      })
-    : [];
-  const nestedToolNames = new Set(nestedTools.map(tool => tool.name));
+  // Resolve thinking level: explicit option > (reopen: the session's own) > agent config > parent session level.
+  // Without the parent step, an unset level falls through to pi's
+  // defaultThinkingLevel (e.g. "max") instead of matching the spawning session.
+  // Same idiom as mention-clone.ts.
+  const thinkingLevel = options.thinkingLevel ?? (reopening ? undefined : agentConfig?.thinking ?? ctx.thinkingLevel);
 
   // The `agent({ schema })` contract: this child reports its answer by calling
   // StructuredOutput, and `structuredJson` below is what the caller reads. The
@@ -1055,6 +1241,40 @@ export async function runAgent(
     ...[...nestedToolNames].filter(name => !disallowedSet?.has(name)),
     ...structuredToolNames,
   ]);
+
+  // As in Claude Code, refuse an agent whose `tools:` list resolved to nothing: with
+  // no tool it can only narrate calls it cannot make. Extension tools register after
+  // spawn (MCP once its servers connect), so they count as possible whenever an
+  // extension they could come from loaded, or any `mcp__` entry can reach a bridge.
+  const loadedNames = new Set(
+    loader
+      .getExtensions()
+      .extensions.filter((e) => e.path !== `<inline:${SCOPE_GATE_NAME}>`)
+      .flatMap((e) => extensionCanonicalNames(e.path)),
+  );
+  const unrecognized = agentConfig?.builtinToolNames?.filter((n) => !BUILTIN_TOOL_NAMES.includes(n)) ?? [];
+  const unmatched = [...extNames].filter((n) => !loadedNames.has(n));
+  // `extensions: false` and `isolated` load nothing, so `loadedNames` is empty then.
+  const extensionToolsPossible =
+    loadedNames.size > 0 &&
+    (extNames.size === 0 || unmatched.length < extNames.size || !!agentConfig?.mcpToolPatterns);
+  if (
+    (unrecognized.length > 0 || unmatched.length > 0) &&
+    toolNames.every((n) => !BUILTIN_TOOL_NAMES.includes(n) || disallowedSet?.has(n)) &&
+    readmitToolNames.size === 0 &&
+    !extensionToolsPossible
+  ) {
+    const reasons = [
+      unrecognized.length > 0 ? `unrecognized [${unrecognized.join(", ")}]` : "",
+      unmatched.length > 0
+        ? `recognized but matched no tools in this session [${unmatched.map((n) => `ext:${n}`).join(", ")}]`
+        : "",
+    ].filter(Boolean);
+    throw new Error(
+      `Agent '${type}' would be spawned with zero tools — refusing. Its tools list resolved to nothing: ` +
+        `${reasons.join("; ")}. Fix the agent's tools frontmatter or pass a different subagent_type.`,
+    );
+  }
 
   // ─── Tool scoping ───────────────────────────────────────────────────────
   //
@@ -1127,19 +1347,30 @@ export async function runAgent(
   // which `rememberAgents` supplies for top-level agents only. Same precedence
   // as `outputTranscript`.
   const persistSession = agentConfig?.persistSession ?? (options.nested ? false : rememberAgents);
+  const parentSessionFile = ctx.sessionManager?.getSessionFile?.();
+  // `per-parent`: a folder named after the spawning session, beside its file.
+  // A parent with no file (`--no-session`, a bare ctx) has nowhere to nest it,
+  // so its children stay where pi would put them, as with `flat`.
+  const parentSessionId = ctx.sessionManager?.getSessionId?.();
+  const childSessionDir = configuredSessionDir
+    ?? (sessionLayout === "per-parent" && parentSessionFile && parentSessionId
+      ? join(dirname(parentSessionFile), parentSessionId)
+      : defaultSessionDir);
   const sessionManager = options.resumeSessionFile
     // Reopening an existing conversation: the file already carries its own
     // header (cwd, parent) and history, so none of the create-time options
-    // apply. `sessionDir` still matters for a later /new or /branch off it.
-    ? SessionManager.open(options.resumeSessionFile, configuredSessionDir ?? defaultSessionDir)
+    // apply. `sessionDir` still matters where the copy goes when another
+    // parent resumes it, and for a later /new or /branch off it.
+    ? reopenSession(options.resumeSessionFile, parentSessionFile, childSessionDir)
     : persistSession
-      ? SessionManager.create(effectiveCwd, configuredSessionDir ?? defaultSessionDir, {
-          // Optional metadata — it only nests the subagent under its spawner in
-          // `/resume`. Until `rememberAgents` this ran solely for the rare
+      ? SessionManager.create(effectiveCwd, childSessionDir, {
+          // Optional metadata: `flat` children nest under their spawner in
+          // `/resume`, and a resume compares it to tell whose child it is
+          // (reopenSession). Until `rememberAgents` this ran solely for the rare
           // `persist_session: true` agent; now it runs for every spawn, so a
           // context without a session manager (a bare programmatic ctx) must
           // still persist rather than take the whole spawn down.
-          parentSession: ctx.sessionManager?.getSessionFile?.(),
+          parentSession: parentSessionFile,
         })
       : SessionManager.inMemory(effectiveCwd);
 
@@ -1173,7 +1404,13 @@ export async function runAgent(
     sessionOpts.thinkingLevel = thinkingLevel;
   }
 
-  const { session } = await runInChildSessionContext(() => createAgentSession(sessionOpts));
+  const { session, modelFallbackMessage } = await runInChildSessionContext(() => createAgentSession(sessionOpts));
+  // Pi could not use the model the reopened conversation recorded and fell back
+  // to its default. Warned the way pi warns at its own session start, and the
+  // way an out-of-scope model is warned: to the user, not the model.
+  if (modelFallbackMessage) ctx.ui.notify(modelFallbackMessage, "warning");
+  // Before bindExtensions, so session_start handlers already see the wrapper.
+  installCacheRetention(session, agentConfig?.cacheRetention ?? getCacheRetention());
 
   const baseSessionName = agentConfig?.name ?? type;
   session.setSessionName(
@@ -1206,6 +1443,7 @@ export async function runAgent(
       disallowedSet,
       extNames,
       narrowing,
+      mcpToolPatterns: isolated ? undefined : agentConfig?.mcpToolPatterns,
       readmitToolNames,
       nestedCallGate,
     });
@@ -1219,9 +1457,11 @@ export async function runAgent(
   const collector = collectResponseText(session);
   const cleanupAbort = forwardAbortSignal(session, options.signal);
 
-  // Build the effective prompt: optionally prepend parent context
+  // Build the effective prompt: optionally prepend parent context. Only for a
+  // fresh conversation — a reopened one already holds its history, and a live
+  // resume never re-sends the parent's either.
   let effectivePrompt = prompt;
-  if (options.inheritContext) {
+  if (options.inheritContext && !options.resumeSessionFile) {
     const parentContext = buildParentContext(ctx);
     if (parentContext) {
       effectivePrompt = parentContext + prompt;
@@ -1240,13 +1480,24 @@ export async function runAgent(
     if (options.signal?.aborted !== true) await session.prompt(effectivePrompt);
     backgroundFailure = await waitForBackgroundTasks(session, { signal: options.signal, isAborted: () => run.aborted });
 
+    // Background children this agent started report before it does — and
+    // before the structured retry, so a structured agent still ends on its
+    // capture. Only an agent with nested tools can own any.
+    await drainChildren(
+      session,
+      nestedTools && nestedRuntime ? { manager: nestedRuntime.manager, parentAgentId: nestedRuntime.parentAgentId } : undefined,
+      run, options.signal, startLen, 0, // a fresh agent: every child is this run's
+    );
+
     // One more prompt when a schema was asked for and nothing usable came back
     // — the model answered in prose, or only ever called the tool invalidly.
     // Inside this `try`, so the turn tracking, the text collector and above all
     // the abort forwarding are still live: torn down first, a retry would be
-    // unkillable.
+    // unkillable. A run its own extension aborted (`ctx.abort()`, #494) is not
+    // asked again: the retry would override the abort.
     if (structuredCapture !== undefined && structuredCapture.json === undefined
-      && !run.aborted && options.signal?.aborted !== true) {
+      && !run.aborted && options.signal?.aborted !== true
+      && finalAssistant(session, startLen)?.stopReason !== "aborted") {
       structuredRetried = true;
       await session.prompt(structuredRetryPrompt(structuredCapture));
       backgroundFailure = await waitForBackgroundTasks(session, { signal: options.signal, isAborted: () => run.aborted });
@@ -1289,12 +1540,15 @@ export async function resumeAgent(
   options: Pick<RunOptions, "maxTurns" | "onTurnEnd" | "onToolActivity" | "onAssistantUsage" | "onCompaction" | "signal"> & {
     /** The agent's type, for its own `max_turns`. */
     type: SubagentType;
+    /** Drain the children this resumed turn starts, as `runAgent` does. */
+    children?: ChildDrain;
   },
 ): Promise<{ text: string; failure?: string } & Pick<RunResult, "aborted" | "steered">> {
   // Boundary for the history fallback: the session already holds prior turns,
   // so only assistant text produced by THIS resume prompt counts as its output
   // — a failed resume must not surface the previous turn's answer (#144).
   const startLen = session.messages.length;
+  const startedAt = Date.now();
   const collector = collectResponseText(session);
   const cleanupAbort = forwardAbortSignal(session, options.signal);
   const run = observeRun(session, { ...options, maxTurns: resolveEffectiveMaxTurns(options.type, options.maxTurns) });
@@ -1304,6 +1558,7 @@ export async function resumeAgent(
     // Already aborted: not prompted, as in `runAgent`.
     if (options.signal?.aborted !== true) await session.prompt(prompt);
     backgroundFailure = await waitForBackgroundTasks(session, { signal: options.signal, isAborted: () => run.aborted });
+    await drainChildren(session, options.children, run, options.signal, startLen, startedAt);
   } finally {
     collector.unsubscribe();
     run.unsubscribe();

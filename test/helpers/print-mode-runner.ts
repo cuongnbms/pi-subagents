@@ -42,6 +42,7 @@
  * names. See `test/subagents-print-mode-e2e.test.ts` for usage.
  */
 import { mkdtempSync, rmSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -53,8 +54,9 @@ import {
   fauxAssistantMessage,
   fauxText,
   fauxToolCall,
-  getCurrentTools,
+  getCurrentSystemPrompt,
   type Model,
+  type SimpleStreamOptions,
   type ToolCall,
 } from "@earendil-works/pi-ai";
 import {
@@ -62,7 +64,9 @@ import {
   type AgentSessionEvent,
   createAgentSession,
   DefaultResourceLoader,
+  type EventBus,
   getAgentDir,
+  type InlineExtension,
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
@@ -81,17 +85,32 @@ export interface ManagerHandle {
   getRecord(id: string): unknown;
 }
 
+/**
+ * Removes a directory a pi session ran in. When a session ends,
+ * `AgentManager.dispose` starts `git worktree prune` in `process.cwd()` and
+ * does not wait for it, by design. On Windows a running process keeps its cwd
+ * from being removed, so an immediate delete fails with EBUSY until git exits
+ * (measured: always within 50 ms). Async `rm`, because only it retries an
+ * EBUSY on the directory itself; `rmSync` retries only after ENOTEMPTY. Still
+ * fails if the directory stays held for about 5 s.
+ */
+export function removeSessionDir(dir: string): Promise<void> {
+  return rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+}
+
 /** A faux reply in any convenient shape; normalized to an AssistantMessage. */
 export type FauxReply = string | FauxContentBlock | FauxContentBlock[] | AssistantMessage;
 
 /**
  * A context-branching responder. Invoked once per model call (parent OR child)
  * with that call's own `Context`, so it can decide what to emit from the prompt
- * it sees — order-independent, unlike a flat FIFO `steps` list.
+ * it sees — order-independent, unlike a flat FIFO `steps` list. `options` are
+ * the request options as they reached the provider (e.g. `cacheRetention`).
  */
 export type FauxResponder = (
   context: Context,
   state: { callCount: number },
+  options?: SimpleStreamOptions,
 ) => FauxReply | Promise<FauxReply>;
 
 export interface RunPrintModeOptions {
@@ -135,6 +154,20 @@ export interface RunPrintModeOptions {
   signal?: AbortSignal;
   /** Additional extension paths loaded only for this test run. */
   extensionPaths?: string[];
+  /** Inline host extensions, e.g. pi's `createToolSearchExtension()`, which SDK sessions do not load. */
+  extensionFactories?: InlineExtension[];
+  /** Faux-mode `defaultTools` setting, e.g. `["+tool_search"]`. */
+  defaultTools?: string[];
+  /** Extension CLI flags, as `pi --name=value` sets them, e.g. `subagents-workflow-file`. */
+  flags?: Record<string, string>;
+  /**
+   * The parent's session manager. Default: in memory. Pass a file-backed one,
+   * such as `SessionManager.open(file)`, to reopen a session an earlier run
+   * left on disk.
+   */
+  sessionManager?: SessionManager;
+  /** The `pi.events` bus extensions share, so a test can listen and call RPC channels. */
+  eventBus?: EventBus;
   /** Called once after the real parent session is created and extensions are bound. */
   onParentSession?: (session: AgentSession, manager: ManagerHandle | undefined) => void;
   /**
@@ -201,12 +234,22 @@ function resolveReply(
 }
 
 /**
+ * Whether a faux call comes from a subagent session rather than the main one.
+ * Keyed on the `<active_agent name="…"/>` tag every subagent system prompt
+ * carries (`buildAgentPrompt`). Not on the `Agent` tool: `general-purpose`
+ * children have it too, since they may delegate.
+ */
+export function isSubagentContext(context: Context): boolean {
+  return getCurrentSystemPrompt(context.messages).includes("<active_agent name=");
+}
+
+/**
  * The common single-spawn flow as a responder. Routes by inspecting the calling
  * session's own context:
- *   - PARENT  (its tool set includes `Agent`):
+ *   - PARENT  (the main session):
  *       · `parentInitial` until an `Agent` tool result is in history (the spawn),
  *       · then `parentFinal` (the answer after the child reports back).
- *   - SUBAGENT (no `Agent` tool): `subagent`.
+ *   - SUBAGENT (`isSubagentContext`): `subagent`.
  * Each route may be a value or a `(ctx) => value` function.
  */
 export function routeBySession(routes: {
@@ -215,8 +258,7 @@ export function routeBySession(routes: {
   subagent: FauxReply | ((ctx: Context) => FauxReply);
 }): FauxResponder {
   return (context) => {
-    const isParent = getCurrentTools(context.messages).some((t) => t.name === "Agent");
-    if (!isParent) return resolveReply(routes.subagent, context);
+    if (isSubagentContext(context)) return resolveReply(routes.subagent, context);
     const spawned = context.messages.some(
       (m) => m.role === "toolResult" && (m as { toolName?: string }).toolName === "Agent",
     );
@@ -333,8 +375,8 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
         throw new Error("runPrintMode (faux mode): provide `respond` or `steps`");
       }
       const max = options.maxModelCalls ?? 16;
-      const factory: FauxResponseStep = async (context, _opts, state) =>
-        toAssistantMessage(await respond(context, state));
+      const factory: FauxResponseStep = async (context, opts, state) =>
+        toAssistantMessage(await respond(context, state, opts));
       faux.setResponses(Array.from({ length: max }, () => factory));
     }
   }
@@ -346,6 +388,8 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
     cwd,
     agentDir,
     additionalExtensionPaths: [EXTENSION_PATH, ...(options.extensionPaths ?? [])],
+    extensionFactories: options.extensionFactories,
+    eventBus: options.eventBus,
     systemPromptOverride: () => options.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
     appendSystemPromptOverride: () => [],
     noPromptTemplates: true,
@@ -353,6 +397,10 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
     noContextFiles: true,
   });
   await loader.reload();
+  // What pi's CLI does with `--name=value` once the extensions are loaded.
+  for (const [name, value] of Object.entries(options.flags ?? {})) {
+    loader.getExtensions().runtime.flagValues.set(name, value);
+  }
 
   // Run any test-supplied registration (e.g. loadCustomAgents) now that globals
   // are isolated but before the parent turn spawns anything.
@@ -366,13 +414,17 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
     modelRegistry: modelRegistry as any,
     modelRuntime: modelRuntime as any,
     resourceLoader: loader,
-    sessionManager: SessionManager.inMemory(cwd),
+    sessionManager: options.sessionManager ?? SessionManager.inMemory(cwd),
     // Live: real settings so an omitted model resolves to your local default
     // (settingsManager.getDefaultModel) and retries/compaction match your config.
     // Faux: in-memory, deterministic, no disk.
     settingsManager: live
       ? SettingsManager.create(cwd, agentDir)
-      : SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } }),
+      : SettingsManager.inMemory({
+          compaction: { enabled: false },
+          retry: { enabled: false },
+          ...(options.defaultTools ? { defaultTools: options.defaultTools } : {}),
+        }),
   });
   session.setSessionName("print-mode-host");
 
@@ -454,7 +506,7 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
       else process.env.HOME = prevHome;
       if (hermeticDir) rmSync(hermeticDir, { recursive: true, force: true });
     }
-    if (ownsCwd) rmSync(cwd, { recursive: true, force: true });
+    if (ownsCwd) await removeSessionDir(cwd);
   };
 
   // --- drive the turn under a wall-clock guard ---

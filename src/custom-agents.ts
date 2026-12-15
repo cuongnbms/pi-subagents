@@ -180,7 +180,7 @@ function loadOneFile(path: string, agents: Map<string, AgentConfig>, source: Age
   // filename-derived one down with it.
   const name = declared || filenameType;
 
-  const { builtinToolNames, extSelectors } = parseToolsField(fm.tools);
+  const { builtinToolNames, extSelectors, mcpToolPatterns } = parseToolsField(fm.tools);
 
   agents.set(name, {
     name,
@@ -192,7 +192,9 @@ function loadOneFile(path: string, agents: Map<string, AgentConfig>, source: Age
     description: str(fm.description) ?? name,
     builtinToolNames,
     extSelectors,
-    disallowedTools: csvListOptional(fm.disallowed_tools),
+    mcpToolPatterns,
+    // `disallowedTools` is Claude Code's spelling of the key.
+    disallowedTools: deniedToolNames(csvListOptional(fm.disallowed_tools ?? fm.disallowedTools)),
     extensions: inheritField(fm.extensions ?? fm.inherit_extensions),
     excludeExtensions: csvListOptional(fm.exclude_extensions),
     skills: inheritField(fm.skills ?? fm.inherit_skills),
@@ -200,6 +202,10 @@ function loadOneFile(path: string, agents: Map<string, AgentConfig>, source: Age
     thinking: str(fm.thinking) as ThinkingLevel | undefined,
     maxTurns: nonNegativeInt(fm.max_turns),
     persistSession: fm.persist_session != null ? fm.persist_session === true : undefined,
+    // No `inherit` here: omitting the key already defers to the setting.
+    cacheRetention: fm.cache_retention === "none" || fm.cache_retention === "short" || fm.cache_retention === "long"
+      ? fm.cache_retention
+      : undefined,
     outputTranscript: fm.output_transcript != null ? fm.output_transcript !== false : undefined,
     sessionDir: str(fm.session_dir),
     allowedSubagents: parseAllowedSubagents(fm.allowed_subagents),
@@ -352,22 +358,60 @@ function csvList(val: unknown, defaults: string[]): string[] {
   return parseCsvField(val) ?? [];
 }
 
+/** Claude Code tool names whose pi built-in is named differently. Keys are lowercase. */
+const CLAUDE_CODE_TOOL_ALIASES: Record<string, string> = { glob: "find", multiedit: "edit" };
+
 /**
- * Partition the `tools:` CSV into the built-in tool allowlist and raw `ext:` selectors.
- * `*` (and the case-insensitive alias `all`, for `tools: all`) expands to all
- * built-ins; plain entries are built-in names; `ext:` entries are extension-tool
- * selectors parsed later by the runner. omitted → all built-ins, no selectors.
- * `tools:` present with only `ext:` entries → zero built-ins (use `*`).
+ * A tool name as pi spells it. Built-ins match case-insensitively, so Claude Code's
+ * `Read` and `LS` work, and a Claude Code name with a differently named pi built-in
+ * maps to it. Anything else comes back unchanged, so runAgent still warns about it.
  */
-function parseToolsField(val: unknown): { builtinToolNames: string[]; extSelectors: string[] | undefined } {
+function normalizeToolName(name: string): string {
+  const lower = name.toLowerCase();
+  return BUILTIN_TOOL_NAMES.find(b => b === lower) ?? CLAUDE_CODE_TOOL_ALIASES[lower] ?? name;
+}
+
+/**
+ * A deny list as the runner applies it. Each entry denies the tool with exactly
+ * that name and the pi built-in it maps to, so an extension
+ * tool named `glob` stays denied rather than becoming `find`. Shared by an agent
+ * file's `disallowed_tools` and a workflow `agent({ disallowedTools })`.
+ */
+export function deniedToolNames(names: string[] | undefined): string[] | undefined {
+  return names?.flatMap(n => [...new Set([n, normalizeToolName(n)])]);
+}
+
+/**
+ * Partition the `tools:` CSV into the built-in tool allowlist, raw `ext:` selectors
+ * and bare `mcp__` entries. `*` (and the case-insensitive alias `all`, for
+ * `tools: all`) expands to all built-ins; plain entries are built-in names, in pi's
+ * or Claude Code's spelling; `ext:` entries are extension-tool selectors parsed
+ * later by the runner; `mcp__<server>__<tool>` entries (exact or `*` patterns)
+ * narrow MCP tools, as pi's `--tools` does. omitted → all built-ins, no selectors.
+ * `tools:` present with only `ext:` or `mcp__` entries → zero built-ins (use `*`).
+ */
+function parseToolsField(val: unknown): {
+  builtinToolNames: string[];
+  extSelectors: string[] | undefined;
+  mcpToolPatterns: string[] | undefined;
+} {
   const entries = csvList(val, BUILTIN_TOOL_NAMES);
   const isWildcard = (e: string) => e === "*" || e.toLowerCase() === "all";
+  const isMcp = (e: string) => e.startsWith("mcp__");
   const hasWildcard = entries.some(isWildcard);
-  const plain = entries.filter(e => !isWildcard(e) && !e.startsWith("ext:"));
+  const plain = [
+    ...new Set(entries.filter(e => !isWildcard(e) && !e.startsWith("ext:") && !isMcp(e)).map(normalizeToolName)),
+  ];
   const extEntries = entries.filter(e => e.startsWith("ext:"));
+  // A server-level `mcp__<server>` means every tool of that server, as in Claude Code.
+  const mcpEntries = entries.filter(isMcp).map(e => {
+    const server = e.slice("mcp__".length);
+    return server && !server.includes("__") ? `${e}__*` : e;
+  });
   return {
     builtinToolNames: hasWildcard ? [...new Set([...BUILTIN_TOOL_NAMES, ...plain])] : plain,
     extSelectors: extEntries.length > 0 ? extEntries : undefined,
+    mcpToolPatterns: mcpEntries.length > 0 ? mcpEntries : undefined,
   };
 }
 

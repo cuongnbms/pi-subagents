@@ -63,8 +63,10 @@ import {
   SessionManager,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
+import { getCacheRetention, installCacheRetention } from "./cache-retention.js";
 import { runInChildSessionContext } from "./child-context.js";
 import { agentMentionReminder } from "./mention.js";
+import { withoutSessionSections } from "./prompts.js";
 import type { SubagentType } from "./types.js";
 
 export interface MentionCloneOptions {
@@ -138,8 +140,11 @@ export async function runMentionClone(opts: MentionCloneOptions): Promise<Mentio
     // The live system prompt, not the one the clone would build from cwd and
     // agentDir — extensions contribute to it per turn. Everything the loader
     // would add on top (AGENTS.md, skills, APPEND_SYSTEM.md) is already in the
-    // rendered prompt, so it is suppressed, as agent-runner does.
-    const systemPrompt = ctx.getSystemPrompt();
+    // rendered prompt, so it is suppressed, as agent-runner does. The `model`
+    // (pi >= 1.9.1) and `cwd` sections cannot be suppressed — pi renders them
+    // after any prompt — so the parent's copies are removed instead. Extension
+    // sections stay: the clone loads no extensions to render them again.
+    const systemPrompt = withoutSessionSections(ctx.getSystemPrompt(), ctx.cwd);
     const loader = new DefaultResourceLoader({
       cwd: ctx.cwd,
       agentDir: getAgentDir(),
@@ -179,6 +184,8 @@ export async function runMentionClone(opts: MentionCloneOptions): Promise<Mentio
       } as Parameters<typeof createAgentSession>[0]),
     );
     session = created.session;
+    // No agent config here — the clone is a copy of the conversation, so only the setting applies.
+    installCacheRetention(session, getCacheRetention());
 
     // User text first, reminder after — the order Claude Code's attachment
     // renderer produces, where the reminder trails the message it is about.

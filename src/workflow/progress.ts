@@ -1,11 +1,12 @@
 /**
- * progress.ts — the workflow progress model, ported from Claude Code.
+ * progress.ts — the workflow progress model, aiming for compatibility with Claude Code's.
  *
- * Progress is an **append-only event log**, not a tree. Agent entries are keyed
- * by `index` and last-write-wins, so a running agent is updated by appending a
- * fresh entry with the same index rather than mutating anything. Every view —
- * the inline card, the workflows dialog, the fleet widget — derives its shape
- * by collapsing that log. Keeping the log authoritative is what lets a batched
+ * Progress is an **event log**, not a tree. Agent entries are keyed by `index`
+ * and last-write-wins, so a running agent is updated by emitting a fresh entry
+ * with the same index rather than mutating anything. The task's copy keeps only
+ * each agent's latest entry, in place (`updateWorkflowProgressBatch`). Every
+ * view — the inline card, the workflows dialog, the fleet widget — derives its
+ * shape by collapsing that log. Keeping the log authoritative is what lets a batched
  * update carry several agents' changes in one message from the worker.
  *
  * Two vocabularies, deliberately distinct:
@@ -299,7 +300,14 @@ export function buildPhaseGroups(
   progress: readonly WorkflowEntry[],
   declared?: readonly WorkflowPhaseMeta[],
 ): PhaseGroup[] {
-  const { agents, phaseTitles } = collapse(progress);
+  return phaseGroupsOf(collapse(progress), declared);
+}
+
+/** {@link buildPhaseGroups} over a log the caller has already collapsed. */
+export function phaseGroupsOf(
+  { agents, phaseTitles }: CollapsedProgress,
+  declared?: readonly WorkflowPhaseMeta[],
+): PhaseGroup[] {
   const observed = groupByPhase(agents, phaseTitles) ?? [];
   const merged = mergePhases(declared, observed);
   if (merged.length === 0 && agents.length > 0) {
@@ -328,8 +336,9 @@ export function stats(progress: readonly WorkflowEntry[], agentCount = 0): Workf
   let started = 0;
   let anyLive = false;
 
-  for (const entry of progress) {
-    if (entry.type !== "workflow_agent") continue;
+  // The log can hold several entries per agent (one per transition, in the
+  // runtime's copy); only each agent's latest one describes it.
+  for (const entry of collapse(progress).agents) {
     seen++;
     if (entry.state === "done") {
       done++;
@@ -369,14 +378,41 @@ export function elapsedMs(
 
 const plural = (n: number, word: string) => (n === 1 ? word : `${word}s`);
 
-/** `1m12s` / `9s` / `340ms`, matching how the rest of the extension reads. */
-export function formatDuration(ms: number): string {
-  if (ms < 1000) return `${Math.max(0, Math.round(ms))}ms`;
-  const totalSeconds = Math.round(ms / 1000);
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  if (minutes === 0) return `${seconds}s`;
-  return `${minutes}m${seconds.toString().padStart(2, "0")}s`;
+/**
+ * `4s`, `12m 43s`, `3h 37m 17s`, `1d 2h 3m`: elapsed time on screens a person
+ * reads. Whole seconds
+ * under a minute, rounded down; past that the seconds round, carrying upward.
+ * Text the model reads keeps `formatMs` (`763.0s`) instead.
+ */
+export function formatElapsed(ms: number): string {
+  const t = Math.max(0, ms);
+  if (t < 60_000) return `${Math.floor(t / 1000)}s`;
+  let days = Math.floor(t / 86_400_000);
+  let hours = Math.floor((t % 86_400_000) / 3_600_000);
+  let minutes = Math.floor((t % 3_600_000) / 60_000);
+  let seconds = Math.round((t % 60_000) / 1000);
+  if (seconds === 60) { seconds = 0; minutes++; }
+  if (minutes === 60) { minutes = 0; hours++; }
+  if (hours === 24) { hours = 0; days++; }
+  if (days > 0) return `${days}d ${hours}h ${minutes}m`;
+  if (hours > 0) return `${hours}h ${minutes}m ${seconds}s`;
+  return `${minutes}m ${seconds}s`;
+}
+
+const pad2 = (n: number) => String(n).padStart(2, "0");
+
+/**
+ * `4s`, `1m05s`, `3h05m`, `1d02h`: the compact two-unit form for list rows,
+ * such as fleet rows. Rounded down throughout.
+ */
+export function formatElapsedCompact(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m${pad2(seconds % 60)}s`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h${pad2(minutes % 60)}m`;
+  return `${Math.floor(hours / 24)}d${pad2(hours % 24)}h`;
 }
 
 export interface WorkflowHeader {
@@ -422,7 +458,7 @@ export function header(
   return {
     name: task.workflowName ?? meta?.name ?? task.summary ?? task.description ?? "workflow",
     subtext: meta?.description ?? task.description ?? task.summary ?? "",
-    stats: `${doneAgents}/${totalAgents} ${plural(totalAgents, "agent")} · ${formatDuration(elapsedMs(task, now))}${suffix}`,
+    stats: `${doneAgents}/${totalAgents} ${plural(totalAgents, "agent")} · ${formatElapsed(elapsedMs(task, now))}${suffix}`,
   };
 }
 
@@ -495,7 +531,7 @@ const GERUND_CANDIDATE = /^[A-Za-z]{3,12}$/;
 /**
  * Render a phase title as an activity: `Scan` → `Scanning`.
  *
- * Only applied in the footer, where the line reads as "what is happening now".
+ * Only applied to the active-phase label, which reads as "what is happening now".
  * Anything that is not a plain short word is left untouched.
  */
 export function gerund(word: string): string {
@@ -531,7 +567,7 @@ const truncate = (text: string, width: number) =>
   text.length <= width ? text : `${text.slice(0, Math.max(1, width - 1))}…`;
 
 /**
- * The footer's "what is this run doing" label.
+ * The "what is this run doing" label, shown on a run's FleetView row.
  *
  * One active phase shows its position; two concurrent phases are joined, since
  * a barrier-free pipeline routinely has work in more than one at a time.
@@ -547,4 +583,21 @@ export function footerPhaseLabel(input: {
     return `${truncate(titles[0], FOOTER_TITLE_WIDTH)} (${input.positionStart}/${input.totalPhases})`;
   }
   return titles.map(t => truncate(t, FOOTER_TITLE_WIDTH)).join(" & ");
+}
+
+/**
+ * {@link footerPhaseLabel} for the phases that still have work outstanding:
+ * `Reviewing (2/3)`. Empty when the run has no phases — the single "Agents"
+ * group a phase-less run collapses into is not one.
+ */
+export function activePhaseLabel(collapsed: CollapsedProgress, declared?: readonly WorkflowPhaseMeta[]): string {
+  if (!collapsed.agents.some(agent => agent.phaseIndex != null)) return "";
+  const groups = phaseGroupsOf(collapsed, declared);
+  const active = groups.flatMap((group, i) => (group.status === "running" ? [i] : []));
+  if (active.length === 0) return "";
+  return footerPhaseLabel({
+    titles: active.map(i => groups[i].title),
+    positionStart: active[0] + 1,
+    totalPhases: groups.length,
+  });
 }
